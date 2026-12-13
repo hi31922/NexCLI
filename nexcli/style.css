@@ -1,0 +1,44 @@
+@define-color canvas #141518;
+@define-color sidebar #191a1e;
+@define-color panel #222329;
+@define-color line #303137;
+@define-color ink #ededee;
+@define-color muted #a8a9b2;
+@define-color accent #f3ad82;
+
+window.chat-window { background: @canvas; color: @ink; }
+headerbar.chat-header { background: @canvas; color: @ink; border-bottom: 1px solid @line; box-shadow: none; }
+.chat-header button, .sidebar button, .composer button, .chat-window menubutton > button { border-radius: 9px; }
+.chat-window .sidebar-toggle { margin-right: 2px; }
+.sidebar { background: @sidebar; border-right: 1px solid @line; }
+.sidebar .new-chat { background: @panel; border: 1px solid #3a3b43; padding: 8px 11px; }
+.sidebar .new-chat:hover { background: #2b2d34; }
+.sidebar .section-label { color: @muted; font-size: 0.82em; font-weight: 700; letter-spacing: 0.09em; }
+.sidebar .history-row { padding: 8px 9px; }
+.sidebar .history-row.active { background: #303039; color: @ink; }
+.sidebar .sidebar-action { padding: 7px 9px; }
+.sidebar .keyhint { color: @muted; font-size: 0.82em; }
+.workspace-strip { padding: 8px 15px; border-bottom: 1px solid @line; }
+.workspace-strip .selection { color: @muted; }
+.workspace-strip .selection:hover { color: @ink; }
+.empty-title { font-size: 2em; font-weight: 650; letter-spacing: -0.02em; }
+.empty-copy, .muted { color: @muted; }
+.message-role { font-size: 0.84em; color: @muted; font-weight: 700; }
+.activity-message { border-left: 2px solid #3d3e46; padding: 3px 0 3px 11px; }
+.activity-message label { color: #bfc0c7; }
+.error-message { border-left-color: #e89a9a; }
+.error-message .message-role { color: #e89a9a; }
+.assistant-message label { color: #ffffff; }
+.user-message { background: @panel; border: 1px solid @line; border-radius: 14px; padding: 12px 15px; }
+.code-block { background: #1b1c21; border: 1px solid @line; border-radius: 9px; padding: 8px 10px; font-family: monospace; }
+.composer { background: @panel; border: 1px solid #3c3d46; border-radius: 17px; padding: 9px; }
+.composer:focus-within { border-color: #77727a; }
+.composer textview, .composer textview text { background: transparent; color: @ink; }
+.composer .send { background: @accent; color: #251a15; }
+.composer .send:hover { background: #ffc39f; }
+.composer .send:disabled { background: #43444b; color: #a5a6ad; }
+.access-selector > button { color: @muted; }
+.access-description { color: @muted; font-size: 0.9em; }
+.file-chip { border: 1px solid #41424a; border-radius: 8px; padding: 0 3px 0 7px; }
+.composer-note { color: @muted; font-size: 0.84em; }
+.usage-bar > trough > progress { background: @accent; }

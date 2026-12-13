@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nexcli"
+version = "0.1.0"
+description = "GTK desktop chat client for Codex, Claude Code, Gemini, Grok Build, and Antigravity"
+requires-python = ">=3.10"
+
+[project.scripts]
+nexcli = "nexcli.__main__:main"
+
+[tool.setuptools]
+packages = ["nexcli"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+nexcli = ["style.css", "icon.svg", "locale/*.json"]
