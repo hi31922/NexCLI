@@ -16,6 +16,10 @@ headerbar.chat-header { background: @canvas; color: @ink; border-bottom: 1px sol
 .sidebar .section-label { color: @muted; font-size: 0.82em; font-weight: 700; letter-spacing: 0.09em; }
 .sidebar .history-row { padding: 8px 9px; }
 .sidebar .history-row.active { background: #303039; color: @ink; }
+.sidebar .chat-filters { background: @canvas; border-radius: 10px; padding: 3px; }
+.sidebar .chat-filters button { font-size: 0.9em; padding: 4px 6px; min-height: 22px; color: @muted; }
+.sidebar .chat-filters button:checked { background: #35363d; color: @ink; }
+.sidebar .cloud-icon { color: #a6c9f6; }
 .sidebar .sidebar-action { padding: 7px 9px; }
 .sidebar .keyhint { color: @muted; font-size: 0.82em; }
 .workspace-strip { padding: 8px 15px; border-bottom: 1px solid @line; }
@@ -40,5 +44,7 @@ headerbar.chat-header { background: @canvas; color: @ink; border-bottom: 1px sol
 .access-selector > button { color: @muted; }
 .access-description { color: @muted; font-size: 0.9em; }
 .file-chip { border: 1px solid #41424a; border-radius: 8px; padding: 0 3px 0 7px; }
+.download-button { color: #b8daff; background: #223549; border: 1px solid #375674; border-radius: 9px; padding: 7px 12px; }
+.download-button:hover { background: #2c4660; }
 .composer-note { color: @muted; font-size: 0.84em; }
 .usage-bar > trough > progress { background: @accent; }

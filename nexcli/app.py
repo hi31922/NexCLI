@@ -21,16 +21,19 @@ from . import APP_ID, APP_NAME
 from .activity import activity_item, plan_update
 from .antigravity import AntigravityProvider
 from .antigravity_models import list_models as list_antigravity_models
+from .claude_models import list_models as list_claude_models, with_saved_model
 from .antigravity_usage import AntigravityUsageAdapter, antigravity_usage_context
 from .chat_scroll import ChatScroll
+from .cloud import CLOUD, CloudClient, account_scope, bridge_path, cloud_input, cloud_turn
 from .codex_client import CodexClient
 from .desktop import GLOBAL_SHORTCUT_LABEL, set_shortcut_enabled, shortcut_state
+from .downloads import file_links, stage_download
 from .gemini_api import GeminiApiError, GeminiApiProvider, list_models as list_gemini_models
 from .gemini_credentials import forget_key, load_key, save_key
 from .grok_build import GrokBuildProvider
 from .i18n import LANGUAGES, LANGUAGE_NAMES, set_language, tr
-from .local_state import LocalState, codex_input
-from .permissions import MODES, WORKSPACE_MODES, permission_overrides, permission_request_summary
+from .local_state import IMAGE_TYPES, LocalState, codex_input
+from .permissions import CLAUDE_MODES, MODES, WORKSPACE_MODES, permission_overrides, permission_request_summary
 from .providers import CliProvider
 from .question_dialog import QuestionDialog
 from .turn_errors import turn_error_text
@@ -38,9 +41,10 @@ from .usage import (ClaudeUsageAdapter, CodexUsageAdapter, GeminiUsageAdapter, G
                     cli_context, fingerprint)
 
 
-PROVIDERS = {"codex": "Codex", "claude": "Claude Code", "gemini-api": "Gemini API", "grok": "Grok Build",
+PROVIDERS = {"codex": "Codex", CLOUD: "Codex Cloud", "claude": "Claude Code", "gemini-api": "Gemini API", "grok": "Grok Build",
              "antigravity": "Antigravity", "gemini": "Gemini CLI"}
-ACTIVE_PROVIDERS = ("codex", "claude", "gemini-api", "grok", "antigravity")
+CODEX_PROVIDERS = ("codex", CLOUD)
+ACTIVE_PROVIDERS = (*CODEX_PROVIDERS, "claude", "gemini-api", "grok", "antigravity")
 CLI_USAGE_ADAPTERS = {"claude": ClaudeUsageAdapter, "grok": GrokUsageAdapter, "antigravity": AntigravityUsageAdapter}
 SOURCE_DIR = Path(__file__).resolve().parent
 
@@ -114,6 +118,9 @@ class Chat:
     files: list = field(default_factory=list)
     loading: bool = False
     read_client: object = None
+    older_cursor: str | None = None
+    read_error: str = ""
+    stream_lost: bool = False
     resumed: bool = False
     turn_id: str | None = None
     turn_failure: tuple | None = None
@@ -135,6 +142,26 @@ class Chat:
         self.messages.append(message)
         return message
 
+    def add_item(self, item):
+        kind = item["type"]
+        if kind == "userMessage":
+            lines = []
+            for part in item.get("content", []):
+                if part["type"] == "text":
+                    lines.append(part["text"])
+                elif part["type"] == "localImage":
+                    lines.append(tr("[Image: {name}]", name=Path(part['path']).name))
+                elif part["type"] == "image":
+                    lines.append(tr("[Image]"))
+            self.add("user", "\n".join(lines), item.get("id"))
+        elif kind == "agentMessage":
+            commentary = item.get("phase") == "commentary"
+            self.add("activity" if commentary else "assistant", assistant_text(item),
+                     item.get("id"), tr("Progress") if commentary else "")
+        elif formatted := activity_item(item):
+            title, text = formatted
+            self.add("activity", text, item["id"], title)
+
 
 class Window(Adw.ApplicationWindow):
     def __init__(self, app, state):
@@ -150,6 +177,11 @@ class Window(Adw.ApplicationWindow):
         self.chats = {}
         self.running = None
         self.client = None
+        self.cloud = None
+        self.cloud_scope = None
+        self.cloud_error = ""
+        self.cloud_refresh_source = 0
+        self.history_filter = "all"
         self.question_dialogs = {}
         self.ready = False
         self.account = None
@@ -170,6 +202,8 @@ class Window(Adw.ApplicationWindow):
         self.gemini_usage = {}
         self.antigravity_models = {}
         self.antigravity_models_pending = set()
+        self.claude_models = {}
+        self.claude_models_pending = set()
         self.models = []
         self.gemini_key = None
         self.gemini_models = []
@@ -216,6 +250,7 @@ class Window(Adw.ApplicationWindow):
 
         self.install_actions()
         self.render_chat()
+        self.connect("notify::is-active", self.on_window_active)
         self.connect("close-request", self.on_close)
 
     def build_sidebar(self):
@@ -235,10 +270,34 @@ class Window(Adw.ApplicationWindow):
         row.append(label("Ctrl+N", "keyhint"))
         new.set_child(row)
         pad.append(new)
+        cloud = button(css="flat", tip=tr("New cloud chat"), action=lambda: self.new_chat(CLOUD))
+        cloud.add_css_class("sidebar-action")
+        row = Gtk.Box(spacing=8)
+        row.append(Gtk.Image.new_from_icon_name("weather-overcast-symbolic"))
+        row.append(label(tr("New cloud chat")))
+        cloud.set_child(row)
+        pad.append(cloud)
+        history_header = Gtk.Box(spacing=4)
         self.recent_heading = label(tr("RECENT CHATS"), "section-label")
         self.recent_heading.set_margin_start(5)
-        self.recent_heading.set_margin_top(13)
-        pad.append(self.recent_heading)
+        self.recent_heading.set_hexpand(True)
+        history_header.append(self.recent_heading)
+        history_header.append(button(icon="view-refresh-symbolic", tip=tr("Refresh chats"), action=self.refresh_chats))
+        pad.append(history_header)
+        filters = Gtk.Box(homogeneous=True, spacing=3)
+        filters.add_css_class("chat-filters")
+        self.history_filters = {}
+        for key, caption in (("all", tr("All")), ("local", tr("Local")), ("cloud", tr("Cloud"))):
+            toggle = Gtk.ToggleButton(label=caption)
+            toggle.add_css_class("flat")
+            if key == "all":
+                toggle.set_active(True)
+            else:
+                toggle.set_group(self.history_filters["all"])
+            toggle.connect("toggled", self.filter_history, key)
+            self.history_filters[key] = toggle
+            filters.append(toggle)
+        pad.append(filters)
         self.history = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_start=12, margin_end=12)
         scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
         self.history_scroll = ChatScroll(scroll, follow_end=False)
@@ -361,7 +420,9 @@ class Window(Adw.ApplicationWindow):
                        margin_top=5, margin_bottom=5, margin_start=5, margin_end=5)
         self.access_menu.set_child(menu)
         self.access_rows = {}
-        for mode, (title, description) in MODES.items():
+        choices = [("codex", mode, text) for mode, text in MODES.items()]
+        choices += [("claude", mode, text) for mode, text in CLAUDE_MODES.items()]
+        for provider, mode, (title, description) in choices:
             row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             row.append(label(tr(title)))
             detail = label(tr(description), "access-description", wrap=True)
@@ -370,7 +431,7 @@ class Window(Adw.ApplicationWindow):
             control = button(tip=tr(title), action=lambda key=mode: self.select_access(key))
             control.set_child(row)
             menu.append(control)
-            self.access_rows[mode] = control
+            self.access_rows[provider, mode] = control
         self.network_row = Adw.SwitchRow(
             title=tr("Internet access for commands"),
             subtitle=tr("Let shell commands connect without a network approval."),
@@ -383,6 +444,8 @@ class Window(Adw.ApplicationWindow):
         return self.access
 
     def current_access(self, chat):
+        if chat.provider == "claude":
+            return chat.access_mode if chat.access_mode in CLAUDE_MODES else "read-only"
         return chat.access_mode or self.default_access()
 
     def default_access(self):
@@ -396,7 +459,7 @@ class Window(Adw.ApplicationWindow):
         return not chat.id or chat.uses_custom_permissions
 
     def select_access(self, mode):
-        if self.running or self.chat.provider != "codex":
+        if self.running or self.chat.provider not in {"codex", "claude"}:
             return
         if mode == "custom" and not self.custom_can_apply(self.chat):
             return
@@ -411,13 +474,17 @@ class Window(Adw.ApplicationWindow):
 
     def refresh_access(self):
         mode = self.current_access(self.chat)
-        title, description = (tr(message) for message in MODES[mode])
+        menu_provider = "claude" if self.chat.provider == "claude" else "codex"
+        modes = CLAUDE_MODES if menu_provider == "claude" else MODES
+        title, description = (tr(message) for message in modes[mode])
         network = self.chat.command_network and mode in WORKSPACE_MODES
-        self.access.set_visible(self.chat.provider == "codex")
+        self.access.set_visible(self.chat.provider in {"codex", "claude"})
+        for (provider, _mode), control in self.access_rows.items():
+            control.set_visible(provider == menu_provider)
         self.access.set_sensitive(self.running is None)
         self.access.set_label(tr("{title} · Internet on", title=title) if network else title)
         self.access.set_tooltip_text(description)
-        self.access_rows["custom"].set_sensitive(self.custom_can_apply(self.chat))
+        self.access_rows["codex", "custom"].set_sensitive(self.custom_can_apply(self.chat))
         self.network_options.set_visible(mode in WORKSPACE_MODES)
         self.network_row.handler_block(self.network_handler)
         self.network_row.set_active(network)
@@ -447,11 +514,19 @@ class Window(Adw.ApplicationWindow):
             self.notify(tr("Could not save settings: {error}", error=error))
 
     def new_chat(self, provider=None):
+        if provider is None and self.history_filter == "cloud":
+            provider = CLOUD
+        if provider is None and self.history_filter == "local" and self.chat.provider == CLOUD:
+            provider = "codex"
         provider = provider or self.chat.provider
         self.chat = Chat(provider if provider in ACTIVE_PROVIDERS else "gemini-api")
+        if self.history_filter != "all" and (provider == CLOUD) != (self.history_filter == "cloud"):
+            self.history_filters["all"].set_active(True)
         self.prefs["provider"] = self.chat.provider
         self.save_settings()
         self.render_chat()
+        if provider == CLOUD and not self.cloud:
+            self.connect_cloud()
         if self.split.get_collapsed():
             self.split.set_show_sidebar(False)
         self.input.grab_focus()
@@ -476,7 +551,45 @@ class Window(Adw.ApplicationWindow):
             return GrokBuildProvider(self.prefs["commands"].get(provider) or None)
         if provider == "antigravity":
             return AntigravityProvider(self.prefs["commands"].get(provider) or None)
-        return CliProvider(provider, self.prefs["commands"].get(provider) or None)
+        command = self.prefs["commands"].get(provider) or None
+        if provider == "claude":
+            _, config = self.claude_models.get(command, (0, None))
+            saved = self.prefs["picks"].get(provider, {}).get("model")
+            return CliProvider(provider, command, config=with_saved_model(config, saved))
+        return CliProvider(provider, command)
+
+    def refresh_claude_models(self):
+        """Replace the built-in Claude choices with the ones the installed CLI reports."""
+        command = self.prefs["commands"].get("claude") or None
+        if command in self.claude_models_pending or not self.adapter_for("claude").available:
+            return
+        checked, cached = self.claude_models.get(command, (None, None))
+        if checked is not None and time.monotonic() - checked < 300:
+            return
+        self.claude_models_pending.add(command)
+
+        def received(config, failed):
+            self.claude_models_pending.discard(command)
+            if self.closing:
+                return
+            self.claude_models[command] = (time.monotonic(), config or cached)
+            if self.chat.provider != "claude" or command != (self.prefs["commands"].get("claude") or None):
+                return
+            if config and config != cached:
+                self.refresh_picks()
+                self.refresh_status()
+            elif failed and checked is None:
+                self.notify(tr("Could not load Claude models from the CLI. Showing the built-in list."))
+
+        def work():
+            try:
+                config = list_claude_models(command)
+            except (OSError, RuntimeError, ValueError):
+                dispatch(received, None, True)
+            else:
+                dispatch(received, config, False)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def refresh_antigravity_models(self):
         command = self.prefs["commands"].get("antigravity") or None
@@ -516,8 +629,9 @@ class Window(Adw.ApplicationWindow):
             ACTIVE_PROVIDERS.index(provider) if provider in ACTIVE_PROVIDERS else Gtk.INVALID_LIST_POSITION
         )
         pick = self.selected_settings()
-        if self.chat.provider == "codex":
-            self.options = {entry["model"]: entry for entry in self.models}
+        if provider in CODEX_PROVIDERS:
+            models = self.models if provider == "codex" else self.cloud.models if self.cloud else []
+            self.options = {entry["model"]: entry for entry in models}
         elif self.chat.provider == "gemini-api":
             self.options = {name: {"displayName": caption} for name, caption in self.gemini_models}
         elif provider == "antigravity":
@@ -587,6 +701,8 @@ class Window(Adw.ApplicationWindow):
             self.load_gemini_account()
         elif self.chat.provider == "antigravity":
             self.refresh_antigravity_models()
+        elif self.chat.provider == "claude":
+            self.refresh_claude_models()
         self.input.get_buffer().set_text(self.chat.draft)
         self.render_files()
         self.render_messages()
@@ -596,6 +712,9 @@ class Window(Adw.ApplicationWindow):
 
     def render_chat_header(self):
         self.heading.set_label(self.chat.title or tr("New chat"))
+        self.project.set_visible(self.chat.provider != CLOUD)
+        if self.chat.provider == CLOUD:
+            return
         selected_folder = self.chat.cwd or str(self.state.workspace_path(self.chat.provider))
         self.project.set_label(short_path(selected_folder))
         project_caption = self.project.get_child()
@@ -613,13 +732,18 @@ class Window(Adw.ApplicationWindow):
         self.pending_paints.clear()
         clear(self.messages)
         self.message_labels.clear()
+        if self.chat.older_cursor and not self.chat.read_error:
+            self.messages.append(button(tr("Load earlier messages"), action=self.load_earlier))
         for message in self.chat.messages:
             self.add_message_widget(message)
-        self.stack.set_visible_child_name("messages" if self.chat.messages else "empty")
+        if self.chat.provider == CLOUD and self.chat.read_error:
+            self.messages.append(label(self.chat.read_error, "muted", wrap=True))
+            self.messages.append(button(tr("Retry"), action=self.refresh_chats))
+        self.stack.set_visible_child_name("messages" if self.messages.get_first_child() else "empty")
         self.empty_title.set_label(tr("Opening chat…") if self.chat.loading else tr("Start a new chat"))
-        self.empty_copy.set_label(
-            "" if self.chat.loading else tr("Ask a question or work in a project folder.")
-        )
+        description = (tr("Messages run in Codex Cloud. Your local folder stays on this device.")
+                       if self.chat.provider == CLOUD else tr("Ask a question or work in a project folder."))
+        self.empty_copy.set_label("" if self.chat.loading else description)
         if chat_changed:
             self.chat_scroll.follow_latest()
 
@@ -657,12 +781,18 @@ class Window(Adw.ApplicationWindow):
             heading.set_label(title)
         text = message["text"]
         formatted = message["role"] == "assistant" and "```" in text and self.chat is not self.running
-        if getattr(box, "_presentation", None) == (text, formatted):
+        downloadable = (message["role"] == "assistant" and self.chat.provider == CLOUD
+                        and self.chat is not self.running and bool(self.chat.id))
+        if getattr(box, "_presentation", None) == (text, formatted, downloadable):
             return
-        box._presentation = (text, formatted)
+        box._presentation = (text, formatted, downloadable)
+        links = list(file_links(text)) if downloadable else []
+        for item in links:
+            if item.kind == "data":
+                text = text.replace(item.source, item.name)
         if not formatted:
             node = box.get_first_child()
-            if isinstance(node, Gtk.Label) and node.get_next_sibling() is None:
+            if not links and isinstance(node, Gtk.Label) and node.get_next_sibling() is None:
                 node.set_label(text)
                 return
             blocks = [text]
@@ -676,6 +806,122 @@ class Window(Adw.ApplicationWindow):
             node = label(block, "code-block" if index % 2 else None, wrap=True)
             node.set_selectable(True)
             box.append(node)
+        for item in links:
+            control = button(css="download-button", tip=item.name)
+            content = Gtk.Box(spacing=7)
+            content.append(Gtk.Image.new_from_icon_name("folder-download-symbolic"))
+            caption = label(tr("Download") + " · " + item.name)
+            caption.set_max_width_chars(42)
+            caption.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            content.append(caption)
+            control.set_child(content)
+            control.set_halign(Gtk.Align.START)
+            control.connect("clicked", self.save_cloud_file, self.chat, message["id"], item)
+            box.append(control)
+
+    def save_cloud_file(self, control, chat, message_id, item):
+        client, cloud, scope = self.client, self.cloud, self.cloud_scope
+        if not cloud or not cloud.connected or not scope or not chat.id:
+            self.notify(tr("Cloud sign-in changed. Reconnect to Codex."))
+            return
+        dialog = Gtk.FileDialog(title=tr("Save As"), accept_label=tr("Save"))
+        dialog.set_initial_name(item.name)
+        downloads = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD)
+        if downloads and Path(downloads).is_dir():
+            dialog.set_initial_folder(Gio.File.new_for_path(downloads))
+
+        def current():
+            return (not self.closing and self.client is client and self.cloud is cloud
+                    and cloud.connected and self.cloud_scope == scope)
+
+        def complete(destination, pending):
+            control.set_sensitive(True)
+            if not current():
+                if pending:
+                    pending.unlink(missing_ok=True)
+                return
+            if pending:
+                try:
+                    pending.replace(destination)
+                except OSError:
+                    pending.unlink(missing_ok=True)
+                    self.notify(tr("Could not save the file. Choose another folder."))
+                else:
+                    self.notify(tr("Saved {name}", name=destination.name))
+            elif item.kind in ("sandbox", "file"):
+                self.offer_cloud_copy(chat, item)
+            else:
+                self.notify(tr("Download failed. Check the link or try another folder."))
+
+        def start(destination, token=None):
+            def work():
+                try:
+                    pending = stage_download(item, destination, chat.id, message_id, scope[1], token)
+                except Exception:
+                    pending = None
+                dispatch(complete, destination, pending)
+
+            if current():
+                self.notify(tr("Downloading {name}…", name=item.name))
+                threading.Thread(target=work, daemon=True).start()
+
+        def selected(_dialog, result):
+            try:
+                path = dialog.save_finish(result).get_path()
+            except GLib.Error as error:
+                if not error.matches(Gtk.dialog_error_quark(), Gtk.DialogError.DISMISSED):
+                    self.notify(error.message)
+                return
+            if not path:
+                self.notify(tr("Choose a folder on this computer."))
+                return
+            if not current():
+                self.notify(tr("Cloud sign-in changed. Reconnect to Codex."))
+                return
+            destination = Path(path)
+            control.set_sensitive(False)
+            if item.kind not in ("sandbox", "file"):
+                start(destination)
+                return
+
+            def authenticated(auth, error):
+                if not current():
+                    return
+                if error or not auth or auth.get("authMethod") != "chatgpt" or not auth.get("authToken"):
+                    complete(destination, None)
+                    return
+                start(destination, auth["authToken"])
+
+            def identified(result, error):
+                if not current():
+                    return
+                if error or not result or account_scope(result) != scope:
+                    control.set_sensitive(True)
+                    self.notify(tr("Cloud sign-in changed. Reconnect to Codex."))
+                    return
+                client.call("getAuthStatus", {"includeToken": True, "refreshToken": False}, authenticated)
+
+            client.call("account/read", {"refreshToken": False}, identified)
+
+        dialog.save(self, None, selected)
+
+    def offer_cloud_copy(self, chat, item):
+        prompt = tr("Please provide {name} as a fresh downloadable HTTPS file link or a small inline data link.",
+                    name=item.name)
+        dialog = Adw.AlertDialog(heading=tr("File unavailable"),
+                                 body=tr("Cloud could not provide this file. You can ask for a fresh copy."))
+        dialog.add_response("cancel", tr("Cancel"))
+        dialog.add_response("draft", tr("Draft request"))
+        dialog.set_close_response("cancel")
+
+        def draft(_dialog, response):
+            if response == "draft" and self.chat is chat and not self.closing and self.input.get_editable():
+                buffer = self.input.get_buffer()
+                buffer.insert(buffer.get_end_iter(), ("\n" if chat.draft else "") + prompt)
+                self.input.grab_focus()
+
+        dialog.connect("response", draft)
+        dialog.present(self)
 
     def queue_paint(self, message):
         self.pending_paints[message["id"]] = message
@@ -713,6 +959,15 @@ class Window(Adw.ApplicationWindow):
     def choose_files(self):
         target = self.chat
         dialog = Gtk.FileDialog(title=tr("Attach images or files"), accept_label=tr("Add files"))
+        if target.provider == CLOUD:
+            dialog.set_title(tr("Attach images"))
+            images = Gtk.FileFilter()
+            images.set_name(tr("Attach images"))
+            for mime in IMAGE_TYPES:
+                images.add_mime_type(mime)
+            filters = Gio.ListStore.new(Gtk.FileFilter)
+            filters.append(images)
+            dialog.set_filters(filters)
 
         def selected(_dialog, result):
             try:
@@ -780,6 +1035,8 @@ class Window(Adw.ApplicationWindow):
         running_here = self.running is self.chat
         if self.chat.provider == "codex":
             available = self.ready and bool(self.account)
+        elif self.chat.provider == CLOUD:
+            available = bool(self.cloud and self.cloud.connected)
         elif self.chat.provider == "gemini-api":
             available = bool(self.gemini_key and self.gemini_models) and not self.gemini_busy
         elif self.chat.provider in ACTIVE_PROVIDERS:
@@ -789,16 +1046,27 @@ class Window(Adw.ApplicationWindow):
         missing_model = (self.chat.provider == "antigravity" and self.current_model() is not None
                          and not self.model_entry().get("nativeModel"))
         self.send.set_sensitive(
-            available and not self.running and not self.chat.loading and not missing_model
+            available and not self.running and not self.chat.loading and not self.chat.read_error and not missing_model
             and bool(self.chat.draft.strip() or self.chat.files)
         )
         self.stop.set_visible(self.running is not None)
         self.stop.set_sensitive(bool(self.running and (self.running.turn_id or self.running.adapter)))
         status = ""
         if running_here:
-            status = tr("Sending…") if self.chat.provider == "codex" and not self.chat.turn_id else tr("Working…")
+            status = tr("Sending…") if self.chat.provider in CODEX_PROVIDERS and not self.chat.turn_id else tr("Working…")
         elif self.running:
             status = tr("Another chat is running")
+        elif self.chat.provider == CLOUD:
+            if self.cloud and not self.cloud.connected:
+                status = tr("Connecting to Codex Cloud…")
+            elif not available:
+                status = self.cloud_error or tr("Connect to start chatting")
+            elif self.chat.loading:
+                status = tr("Opening chat…")
+            elif self.chat.read_error:
+                status = tr("Refresh this chat before replying.")
+            else:
+                status = tr("Cloud workspace")
         elif self.chat.provider == "gemini-api" and self.gemini_busy:
             status = tr("Checking Gemini connection…")
         elif self.chat.provider not in ACTIVE_PROVIDERS:
@@ -812,10 +1080,14 @@ class Window(Adw.ApplicationWindow):
             else:
                 status = tr("The selected Antigravity model is unavailable. Choose another model.")
         self.status.set_label(status)
+        self.status.set_tooltip_text(status or None)
         self.connection.set_visible(self.chat.provider in ACTIVE_PROVIDERS)
-        self.input.set_editable(self.chat.provider in ACTIVE_PROVIDERS)
-        self.attach.set_sensitive(self.chat.provider in ACTIVE_PROVIDERS)
-        if self.chat.provider in {"codex", "gemini-api"}:
+        sending = running_here and self.chat.provider == CLOUD and not self.chat.turn_id
+        self.input.set_editable(self.chat.provider in ACTIVE_PROVIDERS and not sending)
+        self.attach.set_sensitive(self.chat.provider in ACTIVE_PROVIDERS and not sending)
+        self.files_bar.set_sensitive(not sending)
+        self.attach.set_tooltip_text(tr("Attach images") if self.chat.provider == CLOUD else tr("Attach images or files"))
+        if self.chat.provider in {*CODEX_PROVIDERS, "gemini-api"}:
             self.connection.set_label(tr("Connected") if available else tr("Connect"))
         else:
             self.connection.set_label(tr("CLI installed") if available else tr("Set up"))
@@ -823,7 +1095,9 @@ class Window(Adw.ApplicationWindow):
     def connect_or_settings(self):
         if self.chat.provider == "gemini-api":
             self.show_gemini_connection()
-        elif self.chat.provider != "codex" or (self.ready and self.account):
+        elif self.chat.provider == CLOUD and not self.cloud:
+            self.connect_cloud()
+        elif self.chat.provider not in CODEX_PROVIDERS or (self.ready and self.account):
             self.show_settings()
         elif self.ready and self.account_checked:
             self.sign_in()
@@ -983,15 +1257,127 @@ class Window(Adw.ApplicationWindow):
         update()
         dialog.present(self)
 
-    def connect_codex(self):
-        if self.client:
-            return
+    def codex_command(self):
         command = self.prefs["commands"].get("codex") or shutil.which("codex")
         fallback = Path.home() / ".local/npm/bin/codex"
         if not command and fallback.is_file():
             command = str(fallback)
         if not command:
             self.notify(tr("Install Codex CLI or set its executable path in Settings."))
+            return None
+        return str(Path(command).expanduser())
+
+    def connect_cloud(self):
+        if self.closing or self.cloud:
+            return
+        if not self.ready:
+            self.connect_codex()
+            return
+        if not self.account:
+            if self.account_checked:
+                self.sign_in()
+            else:
+                self.refresh_account(offer_login=True)
+            return
+        if not self.cloud_scope or not all(self.cloud_scope):
+            self.cloud_error = tr("Sign in with ChatGPT to use Codex Cloud.")
+            self.render_recent()
+            self.refresh_status()
+            return
+        executable = bridge_path()
+        if not executable:
+            self.cloud_error = tr("Codex Cloud is missing. Run cloud-bridge/build.sh to install it.")
+            self.render_recent()
+            self.refresh_status()
+            return
+
+        def disconnected(reason):
+            if self.cloud is client and not self.closing:
+                self.clear_cloud(reason, keep_draft=not client.login_changed)
+                self.render_chat()
+
+        def started(error):
+            if self.cloud is not client or self.closing:
+                return
+            if error:
+                disconnected(error_text(error))
+                return
+            self.refresh_status()
+            client.refresh(self.render_recent)
+            if self.chat.provider == CLOUD and self.chat.id:
+                self.read_cloud_thread(self.chat)
+            self.refresh_models(client)
+
+        self.cloud_error = ""
+        client = CloudClient(executable, dispatch, self.on_cloud_event, disconnected)
+        self.cloud = client
+        self.render_recent()
+        self.refresh_status()
+        client.start_for(self.cloud_scope, started)
+
+    def clear_cloud(self, reason="", *, keep_draft=False):
+        client, self.cloud = self.cloud, None
+        if client:
+            client.close()
+        if self.cloud_refresh_source:
+            GLib.source_remove(self.cloud_refresh_source)
+            self.cloud_refresh_source = 0
+        self.cloud_error = reason
+        if self.running and self.running.provider == CLOUD:
+            self.finish(self.running, reason or tr("Cloud disconnected. Refresh before resending."))
+        for key in list(self.chats):
+            if key[0] == CLOUD:
+                self.chats.pop(key)
+        if self.chat.provider == CLOUD:
+            previous = self.chat
+            self.chat = Chat(CLOUD)
+            # A transport failure must not turn a follow-up into a new chat.
+            # Keep only unsent input while the original account is active.
+            if keep_draft and self.cloud_scope and (previous.draft or previous.files):
+                self.chat.draft = previous.draft
+                self.chat.files = list(previous.files)
+                if previous.id:
+                    self.chat.id = previous.id
+                    self.chat.read_error = tr("Cloud disconnected. Refresh before resending.")
+                    self.chats[(CLOUD, previous.id)] = self.chat
+
+    def on_cloud_event(self, method, params):
+        if not self.cloud or self.closing:
+            return
+        if method in {"cloud/changed", "cloud/reconnected", "thread/name/updated"}:
+            if method == "cloud/reconnected":
+                chat = self.chats.get((CLOUD, params.get("threadId")))
+                if chat and chat.stream_lost and chat is self.chat and chat is not self.running:
+                    self.read_cloud_thread(chat)
+            if not self.cloud_refresh_source:
+                self.cloud_refresh_source = GLib.timeout_add(800, self.refresh_cloud_list)
+        elif method == "cloud/streamLost":
+            chat = self.running
+            if (chat and chat.provider == CLOUD and chat.id == params.get("threadId")
+                    and chat.turn_id and (not params.get("turnId") or chat.turn_id == params["turnId"])):
+                chat.stream_lost = True
+                chat.read_error = tr("Cloud disconnected. Refresh before resending.")
+                self.finish(chat)
+                if self.chat is chat:
+                    self.render_messages()
+        elif method == "cloud/needsAttention":
+            self.notify(tr("This task needs your approval in Codex Cloud."))
+        elif method == "warning":
+            self.notify(params.get("message") or tr("Some cloud messages could not be displayed."))
+        elif self.running and self.running.provider == CLOUD and self.running.turn_id:
+            self.on_turn_event(CLOUD, method, params)
+
+    def refresh_cloud_list(self):
+        self.cloud_refresh_source = 0
+        if self.cloud and self.cloud.connected and not self.cloud.loading:
+            self.cloud.refresh(self.render_recent)
+        return GLib.SOURCE_REMOVE
+
+    def connect_codex(self):
+        if self.client:
+            return
+        command = self.codex_command()
+        if not command:
             return
         client = CodexClient(command, dispatch, self.on_event, self.on_request, self.disconnected)
         self.client = client
@@ -1018,6 +1404,8 @@ class Window(Adw.ApplicationWindow):
             client.close()
         self.ready = False
         self.account = None
+        self.cloud_scope = None
+        self.clear_cloud()
         self.account_checked = False
         self.account_request += 1
         self.login_url = None
@@ -1055,6 +1443,12 @@ class Window(Adw.ApplicationWindow):
                 self.notify(error_text(error))
                 return
             account = result.get("account")
+            scope = account_scope(result) if (account or {}).get("type") == "chatgpt" else None
+            if self.cloud_scope != scope:
+                if self.cloud_scope:
+                    self.clear_cloud()
+                    self.render_chat()
+                self.cloud_scope = scope
             if self.account != account:
                 self.rates = None
                 self.usage_error = ""
@@ -1066,6 +1460,8 @@ class Window(Adw.ApplicationWindow):
             self.refresh_status()
             self.refresh_recent()
             self.update_usage_provider()
+            if self.cloud_scope and all(self.cloud_scope):
+                self.connect_cloud()
             if self.account:
                 self.refresh_usage()
             else:
@@ -1081,22 +1477,30 @@ class Window(Adw.ApplicationWindow):
 
         client.call("account/read", {"refreshToken": False}, received)
 
-    def refresh_models(self):
+    def refresh_models(self, client=None):
+        client = client or self.client
         models = []
 
         def received(result, error):
-            if error:
-                self.notify(tr("Could not load models: {error}", error=error_text(error)))
+            if self.closing or (client is not self.client and client is not self.cloud):
                 return
-            models.extend(result.get("data", []))
+            if error:
+                if client is self.client or self.chat.provider == CLOUD:
+                    self.notify(tr("Could not load models: {error}", error=error_text(error)))
+                return
+            models.extend(entry for entry in result.get("data", []) if entry.get("model"))
             cursor = result.get("nextCursor")
             if cursor:
-                self.client.call("model/list", {"cursor": cursor}, received)
+                client.call("model/list", {"cursor": cursor}, received)
                 return
-            self.models = models
-            self.refresh_picks()
+            if client is self.cloud:
+                client.models = models
+            else:
+                self.models = models
+            if (self.chat.provider == CLOUD) == (client is self.cloud):
+                self.refresh_picks()
 
-        self.client.call("model/list", {}, received)
+        client.call("model/list", {}, received)
 
     def sign_in(self):
         if self.login_url:
@@ -1132,6 +1536,34 @@ class Window(Adw.ApplicationWindow):
                 self.notify(error.message)
 
         launcher.launch(self, None, opened)
+
+    def on_window_active(self, *_args):
+        if not self.closing and self.is_active() and self.history_filter != "local" and self.cloud:
+            self.cloud.refresh_if_stale(self.render_recent)
+
+    def filter_history(self, toggle, key):
+        if not toggle.get_active():
+            return
+        self.history_filter = key
+        self.history_scroll.adjustment.set_value(0)
+        if key == "cloud" and not self.cloud and self.ready and self.account:
+            self.connect_cloud()
+        elif key != "local" and self.cloud:
+            self.cloud.refresh_if_stale(self.render_recent)
+        self.render_recent()
+
+    def refresh_chats(self):
+        if self.history_filter != "cloud":
+            self.refresh_recent()
+        if self.cloud and self.cloud.connected:
+            self.cloud.refresh(self.render_recent)
+            if self.chat.provider == CLOUD and self.chat.id and self.chat is not self.running:
+                self.read_cloud_thread(self.chat)
+        elif not self.cloud:
+            if self.ready and self.account:
+                self.refresh_account()
+            else:
+                self.connect_cloud()
 
     def refresh_recent(self, more=False):
         if not (self.ready and self.account_checked and self.account):
@@ -1172,19 +1604,34 @@ class Window(Adw.ApplicationWindow):
     def render_recent(self):
         clear(self.history)
         entries = []
-        for row in self.recent:
-            title = row.get("name") or row.get("preview") or tr("Untitled chat")
-            entries.append((row.get("recencyAt") or row.get("updatedAt") or 0, "codex",
-                            row["id"], title, row.get("cwd") or ""))
+        local = self.history_filter != "cloud"
+        remote = self.history_filter != "local"
+        cloud = self.cloud if remote else None
+        for provider, rows in (("codex", self.recent if local else []), (CLOUD, cloud.rows if cloud else [])):
+            for row in rows:
+                title = row.get("name") or row.get("preview") or tr("Untitled chat")
+                entries.append((row.get("recencyAt") or row.get("updatedAt") or 0, provider,
+                                row["id"], title, (row.get("cwd") or "") if provider == "codex" else ""))
         for key, row in self.state.history.items():
             provider = row["provider"]
-            if provider not in PROVIDERS:
+            if not local or provider not in PROVIDERS or provider == CLOUD:
                 continue
             if not self.prefs.get("all_projects") and row["cwd"] != str(self.state.workspace_path(provider)):
                 continue
             entries.append((row["updated"], provider, key, row["title"], row["cwd"]))
+        cloud_error = self.cloud_error or (cloud.list_error if cloud else "")
+        if remote and cloud_error:
+            note = label(cloud_error, "muted", wrap=True)
+            note.set_max_width_chars(25)
+            self.history.append(note)
+            self.history.append(button(tr("Retry"), action=self.refresh_chats))
+        if cloud and (not cloud.connected or cloud.loading):
+            self.history.append(label(tr("Loading cloud chats…"), "muted", wrap=True))
         for _updated, provider, key, title, cwd in sorted(entries, reverse=True):
             title = title.strip().splitlines()[0] if title.strip() else tr("Untitled chat")
+            if provider == CLOUD and self.chat.provider == CLOUD and self.chat.id == key and title != self.chat.title:
+                self.chat.title = title
+                self.render_chat_header()
             control = button(action=lambda kind=provider, chat_id=key, name=title, directory=cwd:
                              self.open_chat(kind, chat_id, name, directory), tip=f"{title} · {PROVIDERS[provider]}",
                              css="flat")
@@ -1192,24 +1639,34 @@ class Window(Adw.ApplicationWindow):
             if self.chat.id == key and self.chat.provider == provider:
                 control.add_css_class("active")
             content = Gtk.Box(spacing=8)
-            content.append(Gtk.Image.new_from_icon_name("chat-message-new-symbolic"))
+            icon = Gtk.Image.new_from_icon_name("weather-overcast-symbolic" if provider == CLOUD
+                                               else "chat-message-new-symbolic")
+            if provider == CLOUD:
+                icon.add_css_class("cloud-icon")
+            content.append(icon)
             caption = label(title)
             caption.set_ellipsize(Pango.EllipsizeMode.END)
             caption.set_hexpand(True)
             content.append(caption)
             control.set_child(content)
             self.history.append(control)
-        if not entries:
+        if not entries and not (remote and cloud_error) and not (cloud and (not cloud.connected or cloud.loading)):
             caption = tr("Connect to see saved Codex chats") if not self.ready else tr("No recent chats")
+            if self.history_filter == "cloud":
+                caption = tr("No cloud chats yet") if cloud else tr("Sign in with ChatGPT to use Codex Cloud.")
             self.history.append(label(caption, "muted", wrap=True))
-        if self.next_cursor:
-            self.history.append(button(tr("Load more"), action=lambda: self.refresh_recent(more=True)))
+        if local and self.next_cursor:
+            self.history.append(button(tr("Load more local chats"), action=lambda: self.refresh_recent(more=True)))
+        if cloud and cloud.cursor and not cloud.loading:
+            self.history.append(button(tr("Load more cloud chats"), action=lambda: cloud.refresh(self.render_recent, more=True)))
 
     def open_chat(self, provider, key, title, cwd):
+        if provider == CLOUD and not (self.cloud and self.cloud.connected):
+            return
         chat = self.chats.get((provider, key))
         if chat is None:
             chat = Chat(provider, cwd, key, title)
-            if provider == "codex":
+            if provider in CODEX_PROVIDERS:
                 chat.loading = True
             else:
                 chat.messages = list(self.state.history[key]["messages"])
@@ -1218,12 +1675,66 @@ class Window(Adw.ApplicationWindow):
         self.chat = chat
         if provider == "codex" and chat.loading and self.ready:
             self.read_thread(chat)
+        elif provider == CLOUD and self.running is not chat:
+            chat.title = title
+            self.read_cloud_thread(chat)
         if provider in ACTIVE_PROVIDERS:
             self.prefs["provider"] = provider
             self.save_settings()
         self.render_chat()
         if self.split.get_collapsed():
             self.split.set_show_sidebar(False)
+        self.input.grab_focus()
+
+    def load_earlier(self):
+        if self.chat.older_cursor and self.running is not self.chat:
+            self.read_cloud_thread(self.chat, older=True)
+
+    def read_cloud_thread(self, chat, older=False):
+        client = self.cloud
+        if not client or not client.connected or chat.read_client is not None:
+            return
+        chat.loading = True
+        chat.read_client = client
+        chat.read_error = ""
+        self.refresh_status()
+
+        def received(items, cursor, error):
+            if self.closing or self.cloud is not client or chat.read_client is not client:
+                return
+            chat.read_client = None
+            chat.loading = False
+            if error:
+                if older:
+                    self.notify(error_text(error))
+                else:
+                    chat.read_error = error_text(error)
+            else:
+                chat.stream_lost = False
+                existing = chat.messages if older else []
+                seen = {message["id"] for message in existing}
+                chat.messages = []
+                for item in items:
+                    if item.get("id") not in seen:
+                        chat.add_item(item)
+                        seen.add(item.get("id"))
+                chat.messages.extend(existing)
+                chat.older_cursor = cursor
+            if self.chat is chat:
+                scroll = self.chat_scroll
+                offset = scroll.end() - scroll.adjustment.get_value()
+                self.render_messages()
+                if older:
+                    def restore(_widget, _clock):
+                        if not self.closing and self.chat is chat:
+                            scroll.adjustment.set_value(max(0, scroll.end() - offset))
+                        return GLib.SOURCE_REMOVE
+                    self.scroll.add_tick_callback(restore)
+                else:
+                    scroll.follow_latest()
+                self.refresh_status()
+
+        client.read_page(chat.id, chat.older_cursor if older else None, received)
 
     def read_thread(self, chat):
         client = self.client
@@ -1245,24 +1756,7 @@ class Window(Adw.ApplicationWindow):
                 chat.title = thread.get("name") or chat.title
                 for turn in thread.get("turns", []):
                     for item in turn.get("items", []):
-                        kind = item["type"]
-                        if kind == "userMessage":
-                            lines = []
-                            for part in item.get("content", []):
-                                if part["type"] == "text":
-                                    lines.append(part["text"])
-                                elif part["type"] == "localImage":
-                                    lines.append(tr("[Image: {name}]", name=Path(part['path']).name))
-                                elif part["type"] == "image":
-                                    lines.append(tr("[Image]"))
-                            chat.add("user", "\n".join(lines), item.get("id"))
-                        elif kind == "agentMessage":
-                            commentary = item.get("phase") == "commentary"
-                            chat.add("activity" if commentary else "assistant", assistant_text(item),
-                                     item.get("id"), tr("Progress") if commentary else "")
-                        elif formatted := activity_item(item):
-                            title, text = formatted
-                            chat.add("activity", text, item["id"], title)
+                        chat.add_item(item)
                     if turn.get("status") == "failed":
                         chat.add("error", turn_error_text(turn.get("error")))
             if self.chat is chat:
@@ -1291,13 +1785,14 @@ class Window(Adw.ApplicationWindow):
             # The CLI lists each supported effort as its own model slug.
             effort = None
         try:
-            cwd = chat.cwd or self.state.workspace(chat.provider)
-            if not Path(cwd).is_dir():
+            cwd = "" if chat.provider == CLOUD else chat.cwd or self.state.workspace(chat.provider)
+            if chat.provider != CLOUD and not Path(cwd).is_dir():
                 raise ValueError(tr("This chat's project folder is no longer available."))
-            if chat.provider == "codex":
+            if chat.provider in CODEX_PROVIDERS:
                 modalities = self.model_entry().get("inputModalities")
-                parts = codex_input(prompt or "Review the attached files.", files,
-                                    modalities is None or "image" in modalities)
+                prepare = cloud_input if chat.provider == CLOUD else codex_input
+                parts = prepare(prompt or "Review the attached files.", files,
+                                modalities is None or "image" in modalities)
             else:
                 for path in files:
                     if not Path(path).is_file():
@@ -1313,25 +1808,92 @@ class Window(Adw.ApplicationWindow):
         chat.commentary_items.clear()
         chat.summary_parts.clear()
         chat.mcp_items.clear()
+        self.running = chat
+        if chat.provider == CLOUD:
+            self.refresh_status()
+            self.send_cloud(chat, model, effort, parts, prompt, files)
+            return
+        self.append_sent_message(chat, prompt, files)
+        if chat.provider == "codex":
+            self.send_codex(chat, model, effort, parts)
+        else:
+            self.send_provider(chat, model, effort, prompt, files)
+        self.refresh_status()
+
+    def append_sent_message(self, chat, prompt, files, message_id=None):
         chat.draft = ""
         chat.files.clear()
         chat.title = chat.title or (prompt.splitlines()[0][:85] if prompt else Path(files[0]).name)
         display = prompt
         if files:
             display = "\n\n".join(filter(None, (prompt, "\n".join(f"[{Path(path).name}]" for path in files))))
-        message = chat.add("user", display)
-        self.running = chat
-        if chat.provider == "codex":
-            self.send_codex(chat, model, effort, parts)
-        else:
-            self.send_provider(chat, model, effort, prompt, files)
+        message = chat.add("user", display, message_id)
+        if self.chat is not chat:
+            return
         self.render_chat_header()
         self.input.get_buffer().set_text("")
         self.render_files()
         self.add_message_widget(message)
         self.stack.set_visible_child_name("messages")
         self.chat_scroll.follow_latest()
-        self.refresh_status()
+
+    def send_cloud(self, chat, model, effort, parts, prompt, files):
+        client = self.cloud
+        original_id = chat.id
+
+        def opened(result, error):
+            if self.closing or self.cloud is not client or self.running is not chat:
+                return
+            if error:
+                self.finish(chat, error)
+                return
+            thread = result.get("thread") or {}
+            key = thread.get("id")
+            if not key or (original_id and key != original_id):
+                self.finish(chat, tr("Cloud returned a different chat. Your message was not sent."))
+                return
+            if (thread.get("status") or {}).get("type") == "active":
+                self.finish(chat, tr("This cloud chat is busy. Refresh when it finishes, then send your draft."))
+                return
+            if thread.get("canAcceptDirectInput") is False:
+                self.finish(chat, tr("This cloud chat is read-only."))
+                return
+            chat.id = key
+            self.chats[(CLOUD, key)] = chat
+            params = cloud_turn(key, parts, model, effort)
+
+            def accepted(response, failure):
+                if self.closing or self.cloud is not client or self.running is not chat:
+                    return
+                turn = (response or {}).get("turn") or {}
+                if failure or not turn.get("id"):
+                    if not failure or failure.get("code") != -32602:
+                        chat.read_error = tr("Cloud could have accepted this message. Refresh before resending.")
+                    self.finish(chat, failure or chat.read_error)
+                    if self.chat is chat:
+                        self.render_messages()
+                    return
+                chat.turn_id = turn["id"]
+                self.append_sent_message(chat, prompt, files, params["clientUserMessageId"])
+                row = {"id": key, "name": chat.title, "updatedAt": int(time.time())}
+                client.rows = [row, *(other for other in client.rows if other["id"] != key)]
+                self.render_recent()
+                self.refresh_status()
+                if turn.get("status") in {"completed", "failed", "interrupted"}:
+                    self.on_turn_event(CLOUD, "turn/completed", {"threadId": key, "turn": turn})
+                    self.read_cloud_thread(chat)
+
+            client.call("turn/start", params, accepted)
+
+        # Activate only on Send. Browsing history must never switch away from
+        # the reply stream of a different chat that is still running.
+        if original_id:
+            client.call("thread/resume", {"threadId": original_id, "excludeTurns": True}, opened)
+        else:
+            params = {"serviceName": "codex_cloud"}
+            if model:
+                params["model"] = model
+            client.call("thread/start", params, opened)
 
     def send_codex(self, chat, model, effort, parts):
         mode = self.current_access(chat)
@@ -1394,6 +1956,8 @@ class Window(Adw.ApplicationWindow):
             chat.id = uuid.uuid4().hex
             self.chats[(chat.provider, chat.id)] = chat
         adapter = self.adapter_for(chat.provider, chat.messages[:-1])
+        if chat.provider == "claude":
+            adapter.access_mode = self.current_access(chat)
         chat.adapter = adapter
         assistant_id = uuid.uuid4().hex
         usage_account = fingerprint(self.gemini_key) if chat.provider == "gemini-api" else None
@@ -1496,13 +2060,14 @@ class Window(Adw.ApplicationWindow):
                               else chat.add("status", notice))
             if self.chat is chat:
                 self.add_message_widget(status_message)
+                self.stack.set_visible_child_name("messages")
         self.running = None
         chat.turn_id = None
         chat.turn_failure = None
         chat.adapter = None
         chat.commentary_items.clear()
         chat.summary_parts.clear()
-        if chat.provider != "codex" and chat.id:
+        if chat.provider not in CODEX_PROVIDERS and chat.id:
             self.state.history[chat.id] = {"provider": chat.provider, "cwd": chat.cwd,
                                            "title": chat.title, "messages": chat.messages,
                                            "session": chat.previous_session, "updated": int(time.time())}
@@ -1515,8 +2080,12 @@ class Window(Adw.ApplicationWindow):
                 self.pending_paints.pop(message["id"], None)
                 self.paint_message(message)
         self.refresh_status()
-        self.refresh_recent()
-        if chat.provider == "codex" and self.ready and self.account:
+        if chat.provider == CLOUD:
+            if self.cloud and self.cloud.connected:
+                self.cloud.refresh(self.render_recent)
+        else:
+            self.refresh_recent()
+        if chat.provider in CODEX_PROVIDERS and self.ready and self.account:
             self.refresh_usage()
         elif chat.provider == "antigravity" and self.chat is chat:
             self.refresh_selected_usage()
@@ -1528,8 +2097,9 @@ class Window(Adw.ApplicationWindow):
         if chat.adapter:
             chat.adapter.stop()
         elif chat.turn_id and self.ready:
-            self.client.call("turn/interrupt", {"threadId": chat.id, "turnId": chat.turn_id},
-                             lambda _result, error: self.notify(error_text(error)) if error else None)
+            client = self.cloud if chat.provider == CLOUD else self.client
+            client.call("turn/interrupt", {"threadId": chat.id, "turnId": chat.turn_id},
+                        lambda _result, error: self.notify(error_text(error)) if error else None)
 
     def on_event(self, method, params):
         if method == "serverRequest/resolved":
@@ -1551,13 +2121,13 @@ class Window(Adw.ApplicationWindow):
             self.usage_pending.pop(self.usage_key("codex"), None)
             self.account = None
             self.account_checked = False
+            self.cloud_scope = None
+            self.clear_cloud()
             self.rates = None
             self.history_request += 1
             self.recent = []
             self.next_cursor = None
-            self.render_recent()
-            self.refresh_status()
-            self.update_usage_provider()
+            self.render_chat()
             self.refresh_account()
             return
         if method == "account/rateLimits/updated":
@@ -1569,8 +2139,11 @@ class Window(Adw.ApplicationWindow):
                 self.usage_errors.pop(key, None)
                 self.render_usage()
             return
+        self.on_turn_event("codex", method, params)
+
+    def on_turn_event(self, provider, method, params):
         chat = self.running
-        if chat is None or chat.provider != "codex" or params.get("threadId") != chat.id:
+        if chat is None or chat.provider != provider or params.get("threadId") != chat.id:
             return
         event_turn_id = params.get("turnId") or (params.get("turn") or {}).get("id")
         if chat.turn_id and event_turn_id and chat.turn_id != event_turn_id:
@@ -1623,7 +2196,7 @@ class Window(Adw.ApplicationWindow):
             return
         chat = self.running
         turn_id = params.get("turnId")
-        if not chat or params.get("threadId") != chat.id or not turn_id or (chat.turn_id and chat.turn_id != turn_id):
+        if not chat or chat.provider != "codex" or params.get("threadId") != chat.id or not turn_id or (chat.turn_id and chat.turn_id != turn_id):
             client.decline(request_id, method)
             return
         if method == "item/tool/requestUserInput":
@@ -1716,8 +2289,8 @@ class Window(Adw.ApplicationWindow):
 
     def usage_key(self, provider=None):
         provider = provider or self.chat.provider
-        if provider == "codex":
-            return provider, fingerprint((self.account, id(self.client), self.ready))
+        if provider in CODEX_PROVIDERS:
+            return "codex", fingerprint((self.account, self.cloud_scope, id(self.client), self.ready))
         if provider == "gemini-api":
             model = self.prefs["picks"].get(provider, {}).get("model")
             try:
@@ -1772,13 +2345,15 @@ class Window(Adw.ApplicationWindow):
             self.usage_display_key = key
             self.render_usage()
             self.refresh_selected_usage()
+        elif self.chat.provider in CODEX_PROVIDERS:
+            self.usage_dialog.set_body(PROVIDERS[self.chat.provider])
 
     def refresh_selected_usage(self):
         if not self.usage_dialog or self.closing:
             return
         provider = self.chat.provider
         key = self.usage_key()
-        if provider == "codex":
+        if provider in CODEX_PROVIDERS:
             self.refresh_usage()
             self.render_usage()
             return
@@ -1841,7 +2416,7 @@ class Window(Adw.ApplicationWindow):
             self.usage_box.append(label(tr("Loading account limits…"), "muted"))
         if snapshot is None:
             self.usage_box.append(label(tr("Unavailable"), "muted"))
-            if provider == "codex" and not (self.ready and self.account):
+            if provider in CODEX_PROVIDERS and not (self.ready and self.account):
                 self.usage_box.append(label(tr("Connect your Codex ChatGPT account to see its limits."), "muted", wrap=True))
             elif provider == "gemini-api" and not self.gemini_key:
                 self.usage_box.append(label(tr("Connect to start chatting"), "muted", wrap=True))
@@ -2026,7 +2601,7 @@ class Window(Adw.ApplicationWindow):
         def manage_connection():
             dialog.close()
             if self.ready and self.account:
-                if self.running and self.running.provider == "codex":
+                if self.running and self.running.provider in CODEX_PROVIDERS:
                     self.notify(tr("Stop the running Codex response before disconnecting."))
                 else:
                     self.prefs["connect_on_launch"] = False
@@ -2092,7 +2667,7 @@ class Window(Adw.ApplicationWindow):
 
     def set_executable(self, provider, path):
         if provider == "codex" and self.client:
-            if self.running and self.running.provider == "codex":
+            if self.running and self.running.provider in CODEX_PROVIDERS:
                 self.notify(tr("Stop the running Codex response before changing its executable."))
                 return
             self.disconnected("")
@@ -2101,11 +2676,20 @@ class Window(Adw.ApplicationWindow):
         if provider == self.chat.provider == "antigravity":
             self.refresh_picks()
             self.refresh_antigravity_models()
+        elif provider == self.chat.provider == "claude":
+            self.refresh_picks()
+            self.refresh_claude_models()
         self.refresh_status()
         self.update_usage_provider()
 
     def on_close(self, _window):
         self.closing = True
+        if self.cloud_refresh_source:
+            GLib.source_remove(self.cloud_refresh_source)
+            self.cloud_refresh_source = 0
+        if self.cloud:
+            self.cloud.close()
+            self.cloud = None
         if self.usage_timer:
             GLib.source_remove(self.usage_timer)
             self.usage_timer = 0

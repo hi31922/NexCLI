@@ -140,10 +140,10 @@ def cli_context(provider, executable):
     return fingerprint((executable, stamps, [(key, os.environ.get(key)) for key in variables]))
 
 
-def cli_read(args, timeout=20, cwd=None):
+def cli_read(args, timeout=20, cwd=None, stdin=subprocess.DEVNULL):
     """Bound captured output and kill the process group on a timeout."""
     with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
-        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=output, stderr=errors,
+        process = subprocess.Popen(args, stdin=stdin, stdout=output, stderr=errors,
                                    cwd=cwd, start_new_session=True)
         try:
             code = process.wait(timeout=timeout)

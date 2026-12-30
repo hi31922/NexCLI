@@ -1,4 +1,4 @@
-"""Codex permission modes and supported access requests."""
+"""Codex and Claude Code permission modes and supported access requests."""
 
 import json
 
@@ -13,7 +13,21 @@ MODES = {
     "full-access": ("Full access", "Run with your account’s filesystem and network access without approval prompts."),
     "custom": ("Custom (config.toml)", "Use your Codex configuration. Select before the first message."),
 }
+CLAUDE_MODES = {
+    "read-only": ("Read-only", "Claude can read and search files. It cannot edit files or run commands."),
+    "edit-files": ("Edit files", "Claude can edit files in the project folder without asking. It cannot run commands."),
+    "full-access": ("Full access", "Claude can edit any file and run any command from your account without asking."),
+}
 WORKSPACE_MODES = {"workspace-write", "untrusted", "auto-review"}
+
+
+def claude_permission_args(mode):
+    """Return the Claude CLI flags for a mode, treating unknown modes as read-only."""
+    if mode == "full-access":
+        return ["--permission-mode", "bypassPermissions", "--tools", "default"]
+    if mode == "edit-files":
+        return ["--permission-mode", "acceptEdits", "--tools", "Read,Glob,Grep,Edit,Write"]
+    return ["--permission-mode", "plan", "--tools", "Read,Glob,Grep"]
 
 
 def permission_overrides(mode, network=False):

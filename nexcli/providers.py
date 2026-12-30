@@ -13,6 +13,7 @@ import tempfile
 import threading
 
 from .i18n import tr
+from .permissions import claude_permission_args
 
 
 class ProviderError(RuntimeError):
@@ -28,6 +29,9 @@ PROVIDERS = {
     "claude": {
         "label": "Claude Code",
         "models": [
+            ("claude-fable-5-2", "Claude Fable 5.2"),
+            ("claude-opus-5-6", "Claude Opus 5.6"),
+            ("claude-sonnet-5-6", "Claude Sonnet 5.6"),
             ("claude-opus-5-5", "Claude Opus 5.5"),
             ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
             ("claude-haiku-5-5", "Claude Haiku 5.5"),
@@ -44,6 +48,9 @@ PROVIDERS = {
         ],
         "efforts": BASE_EFFORTS,
         "model_efforts": {
+            "claude-fable-5-2": EXTENDED_EFFORTS,
+            "claude-opus-5-6": EXTENDED_EFFORTS,
+            "claude-sonnet-5-6": EXTENDED_EFFORTS,
             "claude-opus-5-5": EXTENDED_EFFORTS,
             "claude-sonnet-5-5": EXTENDED_EFFORTS,
             "claude-haiku-5-5": EXTENDED_EFFORTS,
@@ -74,8 +81,9 @@ CLAUDE_TEXT_LIMIT = 256 * 1024
 
 
 class CliProvider:
-    def __init__(self, name, executable=None, *, config=None):
+    def __init__(self, name, executable=None, *, config=None, access_mode="read-only"):
         self.name = name
+        self.access_mode = access_mode
         self.executable = os.path.expanduser(executable or name)
         if config is None:
             config = PROVIDERS[name]
@@ -83,6 +91,7 @@ class CliProvider:
         self.models = config["models"]
         self.efforts = config["efforts"]
         self.model_efforts = config.get("model_efforts", {})
+        self.default_model = config.get("default_model", "sonnet")
         self._lock = threading.Lock()
         self._process = None
         self._running = False
@@ -149,8 +158,8 @@ class CliProvider:
         if self.name == "claude":
             args = [
                 "--print", "--input-format", "stream-json", "--output-format", "stream-json",
-                "--verbose", "--include-partial-messages", "--permission-mode", "plan",
-                "--tools", "Read,Glob,Grep", "--strict-mcp-config", "--disallowedTools", "mcp__*",
+                "--verbose", "--include-partial-messages",
+                *claude_permission_args(self.access_mode), "--strict-mcp-config", "--disallowedTools", "mcp__*",
                 "--disable-slash-commands", "--settings", '{"disableAllHooks":true}',
             ]
             if effort in self.efforts_for(model):

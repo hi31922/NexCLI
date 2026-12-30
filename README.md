@@ -30,6 +30,22 @@ Choose a provider from the dropdown above the chat. Each provider uses your own 
 2. Select **Codex** in NexCLI and click **Connect**.
 3. If prompted, choose **Continue in browser** and sign in with ChatGPT. NexCLI reuses the CLI's existing sign-in and shares its local chat history for the same account and Codex home.
 
+### Codex Cloud
+
+Sign in with ChatGPT through **Codex**. The sidebar shows recent local chats and Codex Cloud conversations for that account and workspace. Cloud chats have a blue cloud icon. Select **Cloud** to see just those chats. Select a conversation, type your reply, and press **Enter** to continue it inside NexCLI. Use **Load earlier messages** for older history or the refresh icon to pick up changes from another device.
+
+**New cloud chat** opens an empty composer. Sending the first message starts a task in the default Cloud environment. Existing chats resume by their original Cloud ID. Their workspace and permissions are managed by Codex Cloud. You can send text and images totaling up to 4 MiB. Local projects and file paths stay on this computer. If a task needs approval, handle the approval in the official Codex Cloud interface.
+
+NexCLI holds Cloud history in memory while connected. It does not save those messages in `provider-chats.json`. If a send is interrupted, refresh the conversation to see whether the message arrived before retrying. Cloud features use your existing account's access and usage limits.
+
+Select **Download** below a Cloud reply, then choose a local destination in **Save As**. NexCLI supports HTTPS file links and embedded data links. For sandbox files it requests a download from ChatGPT using your current sign-in. Some Cloud workspaces do not expose those files. If the file is unavailable, **Draft request** prepares a message asking for another copy. Review it before sending. Downloads never open automatically.
+
+#### Installing the Cloud component on another machine
+
+The local desktop installation looks for `nexcli-cloud` in the `nexcli/` package or `~/.local/lib/nexcli/`. This helper connects via private standard input and output using the [Codex 0.179.0 native Cloud client](https://github.com/openai/codex/tree/rust-v0.179.0/codex-rs/app-server-client/src/cloud_backend). It has no listening network port. The Codex library handles authentication. No separate API key is required.
+
+To build the helper on Arch, install the build tools with `sudo pacman -S --needed base-devel rustup git curl cmake perl python`. The build uses the Rust toolchain specified by Codex 0.179.0 (Rust 1.99.1). Run `./cloud-bridge/build.sh` from this directory. The build downloads pinned sources, compiles the client, and installs it and its license files under `~/.local/lib/nexcli/`. Allow several GiB of build space. For a portable folder, run `./cloud-bridge/build.sh ./nexcli`. Local chat features work independently of the Cloud component.
+
 ### Gemini API
 
 1. Create an API key in Google AI Studio.
@@ -43,7 +59,15 @@ NexCLI saves the verified key in your system keyring when available. Otherwise, 
 1. Install the Claude Code CLI (`claude`) and sign in through it.
 2. Select **Claude Code** in NexCLI. Once the app shows **CLI installed**, choose a model and send a message.
 
-Numbered model choices request that version. Automatic Opus, Sonnet, and Haiku choices follow your Claude Code configuration.
+NexCLI asks the installed CLI which models and thinking levels it supports, so new models appear after you update Claude Code. If the CLI cannot answer, NexCLI shows its built-in list. Numbered model choices request that version. Automatic choices follow your Claude Code configuration.
+
+Use the permissions menu below the message box to choose what Claude may do in the current chat. New and reopened chats start as **Read-only**.
+
+- **Read-only**: read and search files.
+- **Edit files**: also edit files in the project folder without asking. Commands stay off.
+- **Full access**: edit any file and run any command from your account without asking.
+
+MCP servers, slash commands, and hooks are off in every mode.
 
 ### Grok Build
 

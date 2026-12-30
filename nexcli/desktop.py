@@ -34,12 +34,20 @@ def _executable_path():
     return Path.home() / ".local/bin/nexcli"
 
 
-def _application_command():
+def provider_search_path():
     home = Path.home()
-    search_path = os.pathsep.join(str(path) for path in (
-        home / ".local/bin", home / ".local/npm/bin", "/usr/local/bin", "/usr/bin", "/bin",
-    ))
-    return ["/usr/bin/env", f"PATH={search_path}", str(_executable_path())]
+    paths = [
+        str(home / ".local/bin"), str(home / ".local/npm/bin"),
+        *os.environ.get("PATH", "").split(os.pathsep),
+        "/usr/local/bin", "/usr/bin", "/bin", "/usr/local/sbin", "/usr/sbin", "/sbin",
+    ]
+    return os.pathsep.join(dict.fromkeys(path for path in paths if path))
+
+
+def _application_command():
+    launcher = PROJECT_DIR / "NexCLI"
+    executable = launcher if launcher.is_file() and os.access(launcher, os.X_OK) else _executable_path()
+    return ["/usr/bin/env", f"PATH={provider_search_path()}", str(executable)]
 
 
 def _desktop_argument(value):

@@ -11,6 +11,8 @@ from .i18n import tr
 
 
 class CodexClient:
+    startup_seconds = 15
+
     def __init__(self, executable, dispatch, on_notification, on_request, on_disconnect):
         self.executable = executable
         self.dispatch = dispatch
@@ -28,12 +30,15 @@ class CodexClient:
     def connected(self):
         return self._ready
 
+    def command(self):
+        return [os.path.expanduser(self.executable), "--enable", "default_mode_request_user_input", "app-server"]
+
     def start(self, callback):
         """Start app-server and call callback(result, error) after negotiation."""
         self.close()
         try:
             process = subprocess.Popen(
-                [os.path.expanduser(self.executable), "--enable", "default_mode_request_user_input", "app-server"],
+                self.command(),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -61,7 +66,7 @@ class CodexClient:
                 callback(None, error or {"message": tr("Codex closed during startup.")})
 
         self._startup_timer = Timer(
-            15, self.dispatch,
+            self.startup_seconds, self.dispatch,
             args=(self._startup_timed_out, process),
         )
         self._startup_timer.daemon = True
@@ -125,7 +130,8 @@ class CodexClient:
 
     def _startup_timed_out(self, process):
         if self._process is process and not self._ready:
-            self._disconnected(process, tr("Codex did not finish starting within 15 seconds."))
+            self._disconnected(process, tr("Codex did not finish starting within {seconds} seconds.",
+                                           seconds=self.startup_seconds))
 
     def _send(self, message):
         process = self._process
