@@ -72,7 +72,7 @@ class CodexClient:
         self._startup_timer.daemon = True
         self._startup_timer.start()
         self.call("initialize", {
-            "clientInfo": {"name": "nexcli", "title": APP_NAME, "version": "0.1.0"},
+            "clientInfo": {"name": "nexcli", "title": APP_NAME, "version": "0.2.0"},
             "capabilities": {"experimentalApi": True},
         }, initialized)
 
